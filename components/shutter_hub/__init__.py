@@ -44,7 +44,7 @@ CONF_CLOSE_ON_SUN        = "close_on_sun_through"
 CONF_SUN_THROUGH_SENSOR  = "sun_through_sensor"
 CONF_SUN_AZ              = "sun_azimuth"
 CONF_SUN_EL              = "sun_elevation"
-CONF_HEATING             = "heating_needed"
+CONF_COLD_SEASON         = "cold_season"
 CONF_WALL_UP             = "wall_up"
 CONF_WALL_DOWN           = "wall_down"
 CONF_CLICK_WIN           = "click_window"
@@ -54,6 +54,10 @@ CONF_TIME_ID             = "time_id"
 CONF_STATUS_SENSOR       = "status_sensor"
 CONF_POSITION_SENSOR     = "position_sensor"
 CONF_BACKUP_OPEN_TIME    = "backup_open_time"
+CONF_SUNRISE_OPEN_COLD   = "sunrise_open_percent_cold_season"
+CONF_SUNRISE_OPEN_WARM   = "sunrise_open_percent_warm_season"
+CONF_BACKUP_OPEN_COLD    = "backup_open_percent_cold_season"
+CONF_BACKUP_OPEN_WARM    = "backup_open_percent_warm_season"
 CONF_OPEN_ALL_BUTTON     = "open_all_button"
 CONF_CLEAR_OVERRIDES_BUTTON = "clear_overrides_button"
 
@@ -61,11 +65,22 @@ DEFAULT_OPEN_ALL_BUTTON_NAME = "Open All Shutters"
 DEFAULT_CLEAR_OVERRIDES_BUTTON_NAME = "Clear Shutter Overrides"
 
 
+def _validate_backup_needs_time(config):
+    """A group with backup_open_time needs the hub's time_id."""
+    if CONF_TIME_ID not in config:
+        for g in config[CONF_GROUPS]:
+            if CONF_BACKUP_OPEN_TIME in g:
+                raise cv.Invalid(
+                    f"'{CONF_BACKUP_OPEN_TIME}' requires a '{CONF_TIME_ID}:' "
+                    "(RealTimeClock) to be configured on the hub."
+                )
+    return config
+
+
 def _parse_hhmm(value):
     """Parse a plain "HH:MM" (seconds optional) time-of-day into (hour, minute).
 
-    Only hour and minute are used by Feature 1; any seconds component is parsed
-    for tolerance but ignored. Raises cv.Invalid on malformed input or ranges.
+    Any seconds component is validated but ignored.
     """
     text = cv.string(value).strip()
     parts = text.split(":")
@@ -143,13 +158,21 @@ GROUP_SCHEMA = cover.cover_schema(ShutterGroup).extend({
     cv.Optional(CONF_SUNRISE_OFFSET, default="0min"): cv.positive_time_period_minutes,
     cv.Optional(CONF_SUNSET_OFFSET,  default="0min"): cv.positive_time_period_minutes,
     cv.Optional(CONF_SUPPRESS_SUNRISE, default=True): cv.boolean,
+    # Open position (percent) for the sunrise open and the scheduled backup
+    # open, chosen at run time by the hub's cold_season sensor.
+    cv.Optional(CONF_SUNRISE_OPEN_COLD, default=100): cv.int_range(min=1, max=100),
+    cv.Optional(CONF_SUNRISE_OPEN_WARM, default=100): cv.int_range(min=1, max=100),
+    cv.Optional(CONF_BACKUP_OPEN_COLD, default=100): cv.int_range(min=1, max=100),
+    cv.Optional(CONF_BACKUP_OPEN_WARM, default=100): cv.int_range(min=1, max=100),
+    # Time of day of the scheduled backup open; unset means never.
+    cv.Optional(CONF_BACKUP_OPEN_TIME): _parse_hhmm,
     cv.Optional(CONF_WINDOW): WINDOW_SCHEMA,
     cv.Optional(CONF_SUN_THROUGH_SENSOR): cv.use_id(binary_sensor.BinarySensor),
 # ShutterGroup is a Component (loop() does wall-switch click counting), so the
 # group schema must carry the component keys that cg.register_component reads.
 }).extend(cv.COMPONENT_SCHEMA)
 
-CONFIG_SCHEMA = cv.Schema({
+CONFIG_SCHEMA = cv.All(cv.Schema({
     cv.GenerateID(): cv.declare_id(ShutterHub),
     # Optional hub-level HA sub-device. When set, EVERY entity this hub creates
     # (shutter covers, group covers, per-shutter status/position telemetry,
@@ -158,12 +181,10 @@ CONFIG_SCHEMA = cv.Schema({
     cv.Optional(CONF_DEVICE_ID): cv.use_id(Device),
     cv.Required(CONF_SUN_AZ): cv.use_id(sensor.Sensor),
     cv.Required(CONF_SUN_EL): cv.use_id(sensor.Sensor),
-    cv.Optional(CONF_HEATING): cv.use_id(binary_sensor.BinarySensor),
+    cv.Optional(CONF_COLD_SEASON): cv.use_id(binary_sensor.BinarySensor),
     cv.Optional(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
     cv.Required(CONF_SHUTTERS): cv.ensure_list(SHUTTER_SCHEMA),
     cv.Optional(CONF_GROUPS, default=[]): cv.ensure_list(GROUP_SCHEMA),
-    # Feature 1: single global time-of-day for the scheduled backup open.
-    cv.Optional(CONF_BACKUP_OPEN_TIME): _parse_hhmm,
     # Feature 2: optional Open-All button. Accepts `{}` or `{name: ...}`.
     cv.Optional(CONF_OPEN_ALL_BUTTON): button.button_schema(
         OpenAllButton, icon="mdi:window-shutter-open"
@@ -177,7 +198,7 @@ CONFIG_SCHEMA = cv.Schema({
     ).extend({
         cv.Optional(CONF_NAME, default=DEFAULT_CLEAR_OVERRIDES_BUTTON_NAME): cv.string,
     }),
-}).extend(cv.COMPONENT_SCHEMA)
+}).extend(cv.COMPONENT_SCHEMA), _validate_backup_needs_time)
 
 
 # ---------------------------------------------------------------------------
@@ -195,19 +216,17 @@ NESTED_SHUTTER_SCHEMA = SHUTTER_SCHEMA.extend({
     cv.Required(CONF_DOWN_RELAY): cv.string,
 })
 
-NESTED_CONFIG_SCHEMA = cv.Schema({
+NESTED_CONFIG_SCHEMA = cv.All(cv.Schema({
     cv.GenerateID(): cv.declare_id(ShutterHub),
     # Same optional hub-level HA sub-device as the standalone schema; required
     # here for parity so the nested mcp23017_shared_int path also accepts it.
     cv.Optional(CONF_DEVICE_ID): cv.use_id(Device),
     cv.Required(CONF_SUN_AZ): cv.use_id(sensor.Sensor),
     cv.Required(CONF_SUN_EL): cv.use_id(sensor.Sensor),
-    cv.Optional(CONF_HEATING): cv.use_id(binary_sensor.BinarySensor),
+    cv.Optional(CONF_COLD_SEASON): cv.use_id(binary_sensor.BinarySensor),
     cv.Optional(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
     cv.Required(CONF_SHUTTERS): cv.ensure_list(NESTED_SHUTTER_SCHEMA),
     cv.Optional(CONF_GROUPS, default=[]): cv.ensure_list(GROUP_SCHEMA),
-    # Feature 1: single global time-of-day for the scheduled backup open.
-    cv.Optional(CONF_BACKUP_OPEN_TIME): _parse_hhmm,
     # Feature 2: optional Open-All button. Accepts `{}` or `{name: ...}`.
     cv.Optional(CONF_OPEN_ALL_BUTTON): button.button_schema(
         OpenAllButton, icon="mdi:window-shutter-open"
@@ -221,7 +240,7 @@ NESTED_CONFIG_SCHEMA = cv.Schema({
     ).extend({
         cv.Optional(CONF_NAME, default=DEFAULT_CLEAR_OVERRIDES_BUTTON_NAME): cv.string,
     }),
-}).extend(cv.COMPONENT_SCHEMA)
+}).extend(cv.COMPONENT_SCHEMA), _validate_backup_needs_time)
 
 
 def _declare_entity_id(obj_id, cls):
@@ -291,8 +310,8 @@ async def build_shutter_hub(config, relay_resolver=None, button_resolver=None):
 
     cg.add(var.set_sun_azimuth(await cg.get_variable(config[CONF_SUN_AZ])))
     cg.add(var.set_sun_elevation(await cg.get_variable(config[CONF_SUN_EL])))
-    if CONF_HEATING in config:
-        cg.add(var.set_heating_needed(await cg.get_variable(config[CONF_HEATING])))
+    if CONF_COLD_SEASON in config:
+        cg.add(var.set_cold_season(await cg.get_variable(config[CONF_COLD_SEASON])))
     if CONF_TIME_ID in config:
         cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
 
@@ -377,6 +396,13 @@ async def build_shutter_hub(config, relay_resolver=None, button_resolver=None):
         cg.add(gv.set_sunset_offset(g[CONF_SUNSET_OFFSET]))
         cg.add(gv.set_suppress_sunrise_if_sun_through(g[CONF_SUPPRESS_SUNRISE]))
         cg.add(gv.set_close_on_sun_through(g[CONF_CLOSE_ON_SUN]))
+        cg.add(gv.set_sunrise_open_percent(
+            g[CONF_SUNRISE_OPEN_COLD], g[CONF_SUNRISE_OPEN_WARM]))
+        cg.add(gv.set_backup_open_percent(
+            g[CONF_BACKUP_OPEN_COLD], g[CONF_BACKUP_OPEN_WARM]))
+        if CONF_BACKUP_OPEN_TIME in g:
+            hour, minute = g[CONF_BACKUP_OPEN_TIME]
+            cg.add(gv.set_backup_open_time(hour, minute))
         if CONF_WINDOW in g:
             w = g[CONF_WINDOW]
             cg.add(gv.set_window(w[CONF_W], w[CONF_D], w[CONF_H],
@@ -403,17 +429,6 @@ async def build_shutter_hub(config, relay_resolver=None, button_resolver=None):
         for sh in g[CONF_SHUTTERS]:
             cg.add(gv.add_shutter(await cg.get_variable(sh)))
         cg.add(var.add_group(gv))
-
-    # Feature 1: scheduled backup open. The value is already parsed to
-    # (hour, minute) by _parse_hhmm during validation. Requires a time source.
-    if CONF_BACKUP_OPEN_TIME in config:
-        if CONF_TIME_ID not in config:
-            raise cv.Invalid(
-                f"'{CONF_BACKUP_OPEN_TIME}' requires a '{CONF_TIME_ID}:' "
-                "(RealTimeClock) to be configured."
-            )
-        hour, minute = config[CONF_BACKUP_OPEN_TIME]
-        cg.add(var.set_backup_open_time(hour, minute))
 
     # Feature 2: Open-All button. The button is a button::Button (EntityBase
     # only), registered via App.register_button, so it is NOT a counted

@@ -18,6 +18,7 @@ struct Request {
   Shutter *shutter;
   Dir dir;
   bool from_wall_switch;
+  float target;  // final position, 0.0 (closed) .. 1.0 (open)
 };
 
 static constexpr size_t MAX_SHUTTER_POSITIONS = 32;
@@ -38,23 +39,16 @@ class ShutterHub : public Component {
   void add_group(ShutterGroup *g) { groups_.push_back(g); }
   void set_sun_azimuth(sensor::Sensor *s) { sun_az_ = s; }
   void set_sun_elevation(sensor::Sensor *s) { sun_el_ = s; }
-  void set_heating_needed(binary_sensor::BinarySensor *s) { heat_ = s; }
+  void set_cold_season(binary_sensor::BinarySensor *s) { cold_season_ = s; }
   void set_time(time::RealTimeClock *t) { time_ = t; }
-
-  // Feature 1: scheduled backup open. hour/minute is the local time-of-day at
-  // which groups that close at sunset but do NOT open at sunrise are opened as
-  // a backup, once per day. Unset (hour == 255) leaves the feature inert.
-  void set_backup_open_time(uint8_t hour, uint8_t minute) {
-    backup_open_hour_ = hour;
-    backup_open_minute_ = minute;
-  }
 
   // Feature 2: open every currently-closed shutter across all groups, skipping
   // groups closed by sun-through or already opened/cancelled today. Driven by
   // the Open-All button entity.
   void open_all_closed_no_override();
 
-  void enqueue(Shutter *s, Dir d, bool from_wall_switch);
+  // target: final position (0..1); NaN means fully open for UP / closed for DOWN.
+  void enqueue(Shutter *s, Dir d, bool from_wall_switch, float target = NAN);
   void stop_active();
   void cancel_shutter(Shutter *s);
   void cancel_group(ShutterGroup *g);
@@ -66,7 +60,7 @@ class ShutterHub : public Component {
   void schedule_sunset_close();
   void on_sun_update();
   bool sun_through_active(ShutterGroup *g);
-  bool heating_needed_on() const;
+  bool cold_season_on() const;
   float sun_azimuth() const;
   float sun_elevation() const;
 
@@ -85,7 +79,7 @@ class ShutterHub : public Component {
   void finalize_active_(Shutter *finished);
   void refresh_active_position_();
   void ensure_positions_loaded_();
-  void maybe_backup_open_();
+  void backup_open_group_(ShutterGroup *g);
 
   HubState state_{HubState::IDLE};
   uint32_t state_start_ms_{0};
@@ -93,6 +87,7 @@ class ShutterHub : public Component {
   std::deque<Request> queue_;
   Shutter *active_{nullptr};
   Dir active_dir_{Dir::NONE};
+  float active_target_{1.0f};
   uint32_t active_duration_ms_{0};
   float    active_start_pos_{1.0f};
 
@@ -103,16 +98,10 @@ class ShutterHub : public Component {
   std::vector<ShutterGroup *> groups_;
   sensor::Sensor *sun_az_{nullptr};
   sensor::Sensor *sun_el_{nullptr};
-  binary_sensor::BinarySensor *heat_{nullptr};
+  binary_sensor::BinarySensor *cold_season_{nullptr};
   time::RealTimeClock *time_{nullptr};
 
   bool boot_sunset_check_done_{false};
-
-  // Feature 1 state. hour == 255 means backup_open_time was never configured,
-  // so the feature is inert and loop() early-returns before reading the clock.
-  uint8_t backup_open_hour_{255};
-  uint8_t backup_open_minute_{0};
-  bool    backup_open_fired_today_{false};
 
   // Day-rollover detector for the internal daily reset. When the calendar day
   // changes, loop() calls reset_daily_flags() once (no external midnight

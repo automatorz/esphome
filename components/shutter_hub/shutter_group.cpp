@@ -22,6 +22,13 @@ void ShutterGroup::dump_config() {
   ESP_LOGCONFIG(TAG, "Shutter group '%s' (%u shutters, click_window=%ums)",
                 this->get_name().c_str(), (unsigned) shutters_.size(),
                 (unsigned) click_window_ms_);
+  ESP_LOGCONFIG(TAG, "  sunrise_open_percent: cold=%u warm=%u",
+                (unsigned) sunrise_open_cold_pct_, (unsigned) sunrise_open_warm_pct_);
+  if (this->has_backup_open()) {
+    ESP_LOGCONFIG(TAG, "  backup_open_time: %02u:%02u, percent: cold=%u warm=%u",
+                  (unsigned) backup_hour_, (unsigned) backup_minute_,
+                  (unsigned) backup_open_cold_pct_, (unsigned) backup_open_warm_pct_);
+  }
 }
 
 cover::CoverTraits ShutterGroup::get_traits() {

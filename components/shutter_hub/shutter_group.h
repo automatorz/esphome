@@ -39,6 +39,15 @@ class ShutterGroup : public cover::Cover, public Component {
   void set_sunset_offset(uint32_t ms) { sunset_off_ms_ = ms; }
   void set_suppress_sunrise_if_sun_through(bool v) { suppress_sunrise_ = v; }
   void set_close_on_sun_through(bool v) { close_on_sun_through_ = v; }
+  void set_sunrise_open_percent(uint8_t cold, uint8_t warm) {
+    sunrise_open_cold_pct_ = cold; sunrise_open_warm_pct_ = warm;
+  }
+  void set_backup_open_percent(uint8_t cold, uint8_t warm) {
+    backup_open_cold_pct_ = cold; backup_open_warm_pct_ = warm;
+  }
+  void set_backup_open_time(uint8_t hour, uint8_t minute) {
+    backup_hour_ = hour; backup_minute_ = minute;
+  }
   void set_sun_through_sensor(binary_sensor::BinarySensor *b) { sun_through_sensor_ = b; }
   void set_overridden_sensor(binary_sensor::BinarySensor *b) { overridden_sensor_ = b; }
   void set_window(float w, float d, float h, WindowOrientation o, float margin) {
@@ -53,6 +62,16 @@ class ShutterGroup : public cover::Cover, public Component {
   uint32_t sunset_offset_ms() const { return sunset_off_ms_; }
   bool suppress_sunrise_if_sun_through() const { return suppress_sunrise_; }
   bool close_on_sun_through() const { return close_on_sun_through_; }
+  float sunrise_open_target(bool cold) const {
+    return (cold ? sunrise_open_cold_pct_ : sunrise_open_warm_pct_) / 100.0f;
+  }
+  float backup_open_target(bool cold) const {
+    return (cold ? backup_open_cold_pct_ : backup_open_warm_pct_) / 100.0f;
+  }
+  bool has_backup_open() const { return backup_hour_ != 255; }
+  uint16_t backup_open_minutes() const {
+    return (uint16_t) backup_hour_ * 60 + backup_minute_;
+  }
   bool has_window() const { return has_window_; }
   float elevation_margin() const { return window_.margin; }
   bool compute_sun_through_raw(float az, float el) const;
@@ -74,6 +93,10 @@ class ShutterGroup : public cover::Cover, public Component {
   bool sunset_cancelled_today{false};
   bool sun_through_cancelled_today{false};
   bool closed_by_sun_through{false};
+
+  // Latch: the backup open has fired (or been skipped) for today. Re-armed by
+  // the hub at the day rollover; not touched by reset_daily_flags().
+  bool backup_open_fired_today{false};
 
   // Previous sun-through "active" reading, so the reopen fires only on a true
   // active->inactive EDGE (sun-through actually ended) rather than on any
@@ -119,6 +142,10 @@ class ShutterGroup : public cover::Cover, public Component {
   bool open_at_sunrise_{false}, close_at_sunset_{false};
   uint32_t sunrise_off_ms_{0}, sunset_off_ms_{0};
   bool suppress_sunrise_{true};
+  uint8_t sunrise_open_cold_pct_{100}, sunrise_open_warm_pct_{100};
+  uint8_t backup_open_cold_pct_{100}, backup_open_warm_pct_{100};
+  // backup_hour_ == 255: no backup open configured.
+  uint8_t backup_hour_{255}, backup_minute_{0};
   bool close_on_sun_through_{true};
   struct { float w, d, h; WindowOrientation o; float margin; } window_{};
   bool has_window_{false};

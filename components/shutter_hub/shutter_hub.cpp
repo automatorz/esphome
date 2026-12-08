@@ -149,51 +149,32 @@ void ShutterHub::loop() {
     }
   }
 
-  // Daily housekeeping + scheduled backup open. Clock check only, no I2C.
+  // Daily housekeeping + per-group scheduled backup open. Clock check only, no I2C.
   if (time_ != nullptr) {
     auto t = time_->now();
     if (t.is_valid()) {
-      // Day rollover: reset the per-group daily-cancel flags AND re-arm the
-      // backup-open latch, exactly once when a new calendar day begins. This is
-      // internal now — no external midnight on_time trigger is required. The
-      // latch re-arm lives HERE (not in reset_daily_flags()) so it only happens
-      // at the true rollover, where the clock is at ~00:00 (before
-      // backup_open_time) and the backup open therefore waits for the configured
-      // time rather than firing immediately. The manual "Clear Overrides" button
-      // also calls reset_daily_flags() but must NOT re-arm the latch (it can be
-      // pressed after backup_open_time, which would fire the open retroactively).
-      // Guarded so it runs once per day.
+      const uint16_t now_minutes = (uint16_t) t.hour * 60 + t.minute;
+      // Day rollover: reset the daily-cancel flags and re-arm each group's
+      // backup-open latch, once per calendar day. The latch is re-armed here
+      // (not in reset_daily_flags()) so the manual "Clear Overrides" button
+      // cannot retroactively fire a backup open. On the first clock sync after
+      // boot a group's latch is armed only if its time is still ahead today.
       if ((int16_t) t.day_of_year != reset_last_day_) {
         const bool first_sync = (reset_last_day_ == -1);
         reset_last_day_ = (int16_t) t.day_of_year;
         this->reset_daily_flags();
-        // Re-arm the backup-open latch for the new day. EXCEPT on the very first
-        // clock sync after boot: if the device boots/syncs AFTER backup_open_time
-        // (e.g. a reboot in the evening), arming it would make the backup open
-        // fire retroactively and open shutters at night. On first sync, only arm
-        // if we are still BEFORE the configured time today; otherwise treat it as
-        // already fired for today. True midnight rollovers always arm (00:00 is
-        // before any sane backup_open_time).
-        if (first_sync && backup_open_hour_ != 255) {
-          uint16_t now_minutes = (uint16_t) t.hour * 60 + t.minute;
-          uint16_t target_minutes =
-              (uint16_t) backup_open_hour_ * 60 + backup_open_minute_;
-          this->backup_open_fired_today_ = (now_minutes >= target_minutes);
-        } else {
-          this->backup_open_fired_today_ = false;
+        for (auto *g : groups_) {
+          g->backup_open_fired_today =
+              first_sync && g->has_backup_open() &&
+              now_minutes >= g->backup_open_minutes();
         }
       }
 
-      // Feature 1: scheduled backup open. Inert until set_backup_open_time() is
-      // called (hour stays 255). Fires at most once per day via the latch that
-      // reset_daily_flags() re-armed at the day rollover above.
-      if (backup_open_hour_ != 255 && !backup_open_fired_today_) {
-        uint16_t now_minutes = (uint16_t) t.hour * 60 + t.minute;
-        uint16_t target_minutes =
-            (uint16_t) backup_open_hour_ * 60 + backup_open_minute_;
-        if (now_minutes >= target_minutes) {
-          this->maybe_backup_open_();
-          backup_open_fired_today_ = true;
+      for (auto *g : groups_) {
+        if (!g->has_backup_open() || g->backup_open_fired_today) continue;
+        if (now_minutes >= g->backup_open_minutes()) {
+          this->backup_open_group_(g);
+          g->backup_open_fired_today = true;
         }
       }
     }
@@ -235,6 +216,7 @@ void ShutterHub::begin_request_() {
   queue_.pop_front();
   active_ = r.shutter;
   active_dir_ = r.dir;
+  active_target_ = r.target;
   // CRASH BREADCRUMB (low volume: once per movement start). We've seen a rare
   // (~weekly) StoreProhibited null write; this records which shutter is about to
   // be driven RIGHT BEFORE the dereferences below, so if the crash is here the
@@ -246,8 +228,7 @@ void ShutterHub::begin_request_() {
            (unsigned) queue_.size());
   active_start_pos_ = active_->position_known ? active_->position
                        : (r.dir == Dir::UP ? 0.0f : 1.0f);
-  float target = (r.dir == Dir::UP) ? 1.0f : 0.0f;
-  float delta = std::fabs(target - active_start_pos_);
+  float delta = std::fabs(active_target_ - active_start_pos_);
   active_duration_ms_ = (uint32_t)(delta * (float) active_->travel_time_ms());
   if (active_duration_ms_ < 50) active_duration_ms_ = 50;
   active_->current_operation = (r.dir == Dir::UP)
@@ -271,8 +252,7 @@ void ShutterHub::refresh_active_position_() {
               : (float) elapsed / (float) active_duration_ms_;
   if (frac < 0.0f) frac = 0.0f;
   if (frac > 1.0f) frac = 1.0f;
-  float target = (active_dir_ == Dir::UP) ? 1.0f : 0.0f;
-  float new_pos = active_start_pos_ + (target - active_start_pos_) * frac;
+  float new_pos = active_start_pos_ + (active_target_ - active_start_pos_) * frac;
   active_->position = new_pos;
   active_->position_known = true;
   active_->current_operation = (active_dir_ == Dir::UP)
@@ -291,7 +271,22 @@ void ShutterHub::refresh_active_position_() {
   }
 }
 
-void ShutterHub::enqueue(Shutter *s, Dir d, bool from_wall_switch) {
+// True when the shutter is already at or past the target in direction d.
+static bool reached_target(const Shutter *s, Dir d, float target) {
+  if (!s->position_known) return false;
+  if (d == Dir::UP) return s->position >= (target >= 1.0f ? 0.99f : target - 0.01f);
+  return s->position <= (target <= 0.0f ? 0.01f : target + 0.01f);
+}
+
+void ShutterHub::enqueue(Shutter *s, Dir d, bool from_wall_switch, float target) {
+  if (std::isnan(target)) target = (d == Dir::UP) ? 1.0f : 0.0f;
+  // A partial open from an unknown position is skipped (even for the active
+  // mover still settling); the next full close recalibrates.
+  if (d == Dir::UP && target < 0.99f && !s->position_known) {
+    ESP_LOGI(TAG, "'%s': position unknown, skipping partial open to %.0f%%",
+             s->get_name().c_str(), target * 100.0f);
+    return;
+  }
   // NOTE: enqueue no longer touches any daily-cancel flags. Those flags live
   // on ShutterGroup and are set by the group at the manual-command origin
   // (ShutterGroup::fire_click_ / control). from_wall_switch here only controls
@@ -311,17 +306,25 @@ void ShutterHub::enqueue(Shutter *s, Dir d, bool from_wall_switch) {
   // naturally false for it and the reverse still works. position_known guard:
   // if we don't actually know the position, don't skip (let it run so the user
   // can still command it).
-  if (active_ != s && s->position_known) {
-    if (d == Dir::UP && s->position >= 0.99f) {
-      return;
-    }
-    if (d == Dir::DOWN && s->position <= 0.01f) {
-      return;
-    }
-  }
+  if (active_ != s && reached_target(s, d, target)) return;
 
   if (active_ == s) {
-    if (active_dir_ == d) return;
+    if (active_dir_ == d) {
+      // Same direction: only extend the move when the new target is further.
+      const bool further = (d == Dir::UP) ? target > active_target_ : target < active_target_;
+      if (further) {
+        if (state_ == HubState::MOVING) {
+          this->refresh_active_position_();
+          active_start_pos_ = active_->position;
+          state_start_ms_ = millis();
+        }
+        active_target_ = target;
+        active_duration_ms_ =
+            (uint32_t)(std::fabs(active_target_ - active_start_pos_) * (float) active_->travel_time_ms());
+        if (active_duration_ms_ < 50) active_duration_ms_ = 50;
+      }
+      return;
+    }
     stop_active();
     // A mid-travel reverse stops the active mover and immediately enqueues the
     // opposite-direction request below. finalize_active_() (called by
@@ -334,7 +337,7 @@ void ShutterHub::enqueue(Shutter *s, Dir d, bool from_wall_switch) {
     state_ = HubState::COOLDOWN;
     state_start_ms_ = millis();
   } else if (active_ != nullptr && from_wall_switch) {
-    Request preempted{active_, active_dir_, false};
+    Request preempted{active_, active_dir_, false, active_target_};
     stop_active();  // resets preempted shutter's icon to IDLE
     // Same reasoning as the reverse path: preempting a DIFFERENT moving group
     // from a wall switch stops the active mover and enqueues new work in this
@@ -351,8 +354,8 @@ void ShutterHub::enqueue(Shutter *s, Dir d, bool from_wall_switch) {
     preempted.shutter->publish_state(false);
     preempted.shutter->publish_status();
   }
-  if (from_wall_switch) queue_.push_front({s, d, true});
-  else                  queue_.push_back({s, d, false});
+  if (from_wall_switch) queue_.push_front({s, d, true, target});
+  else                  queue_.push_back({s, d, false, target});
 
   // Visual feedback: a shutter sitting in the queue (not yet the active one)
   // immediately shows the opening/closing icon in HA, so a batch command makes
@@ -384,8 +387,7 @@ void ShutterHub::stop_active() {
                 : (float) elapsed / (float) active_duration_ms_;
     if (frac < 0.0f) frac = 0.0f;
     if (frac > 1.0f) frac = 1.0f;
-    float target = (active_dir_ == Dir::UP) ? 1.0f : 0.0f;
-    float new_pos = active_start_pos_ + (target - active_start_pos_) * frac;
+    float new_pos = active_start_pos_ + (active_target_ - active_start_pos_) * frac;
     if (new_pos < 0.0f) new_pos = 0.0f;
     if (new_pos > 1.0f) new_pos = 1.0f;
     active_->position = new_pos;
@@ -446,8 +448,7 @@ void ShutterHub::cancel_group(ShutterGroup *g) {
 
 void ShutterHub::complete_active_() {
   if (active_ == nullptr) return;
-  if (active_dir_ == Dir::UP) active_->position = 1.0f;
-  else                        active_->position = 0.0f;
+  active_->position = active_target_;
   active_->position_known = true;
   this->finalize_active_(active_);
 }
@@ -471,8 +472,8 @@ float ShutterHub::sun_azimuth() const {
 float ShutterHub::sun_elevation() const {
   return (sun_el_ && !std::isnan(sun_el_->state)) ? sun_el_->state : NAN;
 }
-bool ShutterHub::heating_needed_on() const {
-  return heat_ != nullptr && heat_->state;
+bool ShutterHub::cold_season_on() const {
+  return cold_season_ != nullptr && cold_season_->state;
 }
 
 bool ShutterHub::sun_through_active(ShutterGroup *g) {
@@ -484,24 +485,30 @@ bool ShutterHub::sun_through_active(ShutterGroup *g) {
   return g->compute_sun_through_raw(az, el);
 }
 
-void ShutterHub::maybe_backup_open_() {
-  // Backup open: for groups that close at sunset but do NOT open at sunrise,
-  // open any member still closed. Skip the whole group if it was already
-  // opened/cancelled today or is currently closed by sun-through. Movement is
-  // one shutter at a time through the hub queue, mirroring schedule_sunrise_open.
-  ESP_LOGI(TAG, "Backup open: checking groups at %02u:%02u",
-           (unsigned) backup_open_hour_, (unsigned) backup_open_minute_);
-  for (auto *g : groups_) {
-    if (!g->close_at_sunset() || g->open_at_sunrise()) continue;
-    if (g->sunrise_cancelled_today || g->closed_by_sun_through) continue;
-    for (auto *s : g->shutters()) {
-      // Only open members that are currently closed; skip the rest.
-      if (!(s->position_known && s->position <= 0.01f)) continue;
-      this->enqueue(s, Dir::UP, false);
+void ShutterHub::backup_open_group_(ShutterGroup *g) {
+  // Skip a group already opened/cancelled today or closed by sun-through.
+  // Members already at or past the season's backup target stay where they are.
+  if (g->sunrise_cancelled_today || g->closed_by_sun_through) return;
+  // Do not open into active sun-through; the next sun update would close it again.
+  if (g->close_on_sun_through() && !this->cold_season_on() && this->sun_through_active(g)) return;
+  const float target = g->backup_open_target(this->cold_season_on());
+  bool any = false;
+  for (auto *s : g->shutters()) {
+    if (reached_target(s, Dir::UP, target)) continue;
+    if (target < 0.99f && !s->position_known) {
+      this->enqueue(s, Dir::UP, false, target);  // logs the skip
+      continue;
     }
-    // Treat the backup open as the morning open having happened for this group.
-    g->sunrise_cancelled_today = true;
+    if (!any) {
+      ESP_LOGI(TAG, "Backup open: group '%s' to %.0f%%", g->get_name().c_str(),
+               target * 100.0f);
+      any = true;
+    }
+    this->enqueue(s, Dir::UP, false, target);
   }
+  // Sunrise-opening groups already had their morning open; flagging them would
+  // suppress the post-sun-through reopen.
+  if (!g->open_at_sunrise()) g->sunrise_cancelled_today = true;
 }
 
 void ShutterHub::open_all_closed_no_override() {
@@ -525,11 +532,15 @@ void ShutterHub::schedule_sunrise_open() {
     if (g->suppress_sunrise_if_sun_through() && this->sun_through_active(g)) continue;
     uint32_t off = g->sunrise_offset_ms();
     for (auto *s : g->shutters()) {
-      // Option (b): skip any member already open; enqueue the rest one at a
-      // time through the existing hub queue.
-      if (s->position_known && s->position >= 0.99f) continue;
-      if (off == 0) this->enqueue(s, Dir::UP, false);
-      else this->set_timeout(off, [this, s]() { this->enqueue(s, Dir::UP, false); });
+      // Season and target are read when the open fires, after any offset delay.
+      // Members already at or past the target stay put.
+      auto open = [this, g, s]() {
+        const float target = g->sunrise_open_target(this->cold_season_on());
+        if (reached_target(s, Dir::UP, target)) return;
+        this->enqueue(s, Dir::UP, false, target);
+      };
+      if (off == 0) open();
+      else this->set_timeout(off, open);
     }
   }
 }
@@ -553,10 +564,10 @@ void ShutterHub::on_sun_update() {
     bool active = this->sun_through_active(g);
     g->publish_sun_through(active);
     if (!g->close_on_sun_through()) continue;
-    // For the cancelled / heating paths we take no sun-through ACTION, but we
+    // For the cancelled / cold-season paths we take no sun-through ACTION, but we
     // still track the edge so that when the suppression clears, the NEXT update
     // does not see a stale prev-active and fire a spurious reopen.
-    if (g->sun_through_cancelled_today || this->heating_needed_on()) {
+    if (g->sun_through_cancelled_today || this->cold_season_on()) {
       g->sun_through_prev_active_ = active;
       continue;
     }
@@ -620,13 +631,8 @@ void ShutterHub::reset_daily_flags() {
   //   1. the internal midnight day-rollover (loop()), and
   //   2. the manual "Clear Shutter Overrides" button, which can be pressed at
   //      ANY time of day.
-  // It deliberately does NOT re-arm the backup-open latch
-  // (backup_open_fired_today_). Re-arming is done ONLY by the day-rollover in
-  // loop(), where it is safe because the clock is at 00:00 (before the configured
-  // backup_open_time). Re-arming here would let the button retroactively trigger
-  // the backup open: pressing it in the evening (now >= backup_open_time) would
-  // immediately open every close-at-sunset/not-open-at-sunrise shutter — the bug
-  // observed when the button opened shutters at night.
+  // It deliberately does NOT re-arm the groups' backup-open latches; only the
+  // day-rollover in loop() does, so the button cannot trigger a backup open.
   for (auto *g : groups_) {
     g->sunrise_cancelled_today     = false;
     g->sunset_cancelled_today      = false;

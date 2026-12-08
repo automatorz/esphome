@@ -49,34 +49,78 @@ individually through the hub queue, skipping any member already at the target
 position. A manual command (wall-switch double-click or an HA command on the
 group) cancels that group's sun automation for the rest of the day.
 
-## Hub-level keys: `backup_open_time` and `open_all_button`
+## Season and open positions
 
-These two OPTIONAL keys live directly under `shutter_hub:` (next to `id`,
-`time_id`, etc.), NOT per group.
-
-### `backup_open_time` — scheduled backup open
-
-A single global time-of-day (`"HH:MM"`, seconds optional) at which shutters
-that are configured to close at sunset but NOT open at sunrise are opened as a
-backup, in case they were never opened manually that morning. It fires at most
-once per day.
+The hub's optional `cold_season` key takes a `binary_sensor`. While it is on,
+the group's `*_cold_season` percentages apply; otherwise (off, before the first
+update, or not configured) the `*_warm_season` ones apply. While it is on, sun-through
+also does not close the shutters. The season is read when each open starts, after any `sunrise_offset` delay.
 
 ```yaml
 shutter_hub:
-  time_id: sntp_time   # required when backup_open_time is set
-  backup_open_time: "09:30"
+  cold_season: heating_needed   # binary_sensor id
 ```
 
-When the local clock crosses the configured time, for every group where
-`close_at_sunset: true` AND `open_at_sunrise: false` the hub opens each member
-shutter that is still closed (one at a time through the queue). A group is
-skipped entirely if it was already opened/cancelled today
-(`sunrise_cancelled_today`) or is currently closed by sun-through
-(`closed_by_sun_through`). After opening a group it is marked as having had its
-morning open, so sun-through logic treats it like a normal post-sunrise group.
+Group options (integers 1-100, default `100`, which opens fully):
 
-`backup_open_time` requires a `time_id:` (a `time` RealTimeClock); configuring
-it without one is a validation error. If omitted, the feature is fully inert.
+| Option | Applies to |
+|---|---|
+| `sunrise_open_percent_cold_season` | sunrise open, cold season |
+| `sunrise_open_percent_warm_season` | sunrise open, warm season |
+| `backup_open_percent_cold_season` | backup open, cold season |
+| `backup_open_percent_warm_season` | backup open, warm season |
+
+At 10 the shutter opens only 10% and stays 90% closed. A shutter that is
+already open past the target stays where it is (it is never closed). The
+percentages affect only the sunrise open and the backup open; the reopen after
+sun-through ends always opens fully.
+
+If a shutter's position is unknown (never moved or restored), a partial open
+(sunrise or backup, target below 100%) is skipped and logged; the shutter does
+not move. Full opens and all closes run as usual, so the next sunset close
+recalibrates the position. A full-open command that arrives during a partial
+open extends the move to fully open.
+
+## Group option: `backup_open_time`
+
+Time of day (`"HH:MM"`, seconds optional) at which the group is opened once per
+day. If unset, the group is never force-opened. It requires `time_id:` on the
+hub (`time` RealTimeClock); configuring it without one is a validation error.
+
+```yaml
+shutter_hub:
+  time_id: sntp_time
+  cold_season: heating_needed
+  groups:
+    - id: kitchen_shutter
+      shutters: [kitchen_shutter_dev]
+      open_at_sunrise: true
+      sunrise_open_percent_cold_season: 10
+      sunrise_open_percent_warm_season: 100
+      backup_open_time: "09:30"
+      backup_open_percent_cold_season: 50
+      backup_open_percent_warm_season: 100
+```
+
+When the clock crosses `backup_open_time`, each member that is not already at
+or past the season's backup percentage is opened to it, one at a time through
+the queue. The group is skipped if it was manually overridden today
+(`sunrise_cancelled_today`), is closed by sun-through, or sun-through is
+currently active on it (warm season, `close_on_sun_through`). A group without
+`open_at_sunrise` is then marked as having had its morning open. After a
+reboot past the configured time the backup open does not fire for that day.
+
+## Migration
+
+- Hub-level `backup_open_time` is removed (it is now a validation error).
+  It used to open every group with `close_at_sunset: true` and
+  `open_at_sunrise: false`. Set `backup_open_time` on each group that should be
+  opened; groups without it are never force-opened.
+- Hub key `heating_needed` is renamed to `cold_season` (same meaning). Only the
+  key changes: `cold_season: heating_needed` keeps referencing a binary sensor
+  with id `heating_needed`.
+
+## Hub-level key: `open_all_button`
 
 ### `open_all_button` — Open All Shutters button
 
